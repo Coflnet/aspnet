@@ -1,0 +1,63 @@
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/coflnet/aspnet:10.0-noble
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: docker build --no-cache -t new .
+
+      - name: Test
+        run: ./test.sh new
+
+      - name: Scan
+        run: |
+          docker save new -o image.tar
+          docker run --rm -v "$PWD/image.tar:/image.tar:ro" \
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --input /image.tar --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+
+      # Every publish rebuilds and deploys the services, so skip it when nothing they get has changed.
+      - name: Publish if changed
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          ./contents.sh new > new.txt
+          # Only a manual run publishes without comparing (first image, or the published one cannot be pulled).
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+            docker pull -q "$IMAGE"
+            ./contents.sh "$IMAGE" > published.txt
+            if diff published.txt new.txt; then
+              echo "Nothing changed, not published." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          docker tag new "$IMAGE"
+          docker push "$IMAGE"
+          docker image inspect -f 'Published {{index .RepoDigests 0}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
